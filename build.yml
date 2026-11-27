@@ -1,0 +1,140 @@
+# Nexora – Build-Workflow für GitHub Actions
+#
+# Was passiert: Bei jedem Hochladen (Push) werden alle Tests ausgeführt
+#               und danach eine Debug-APK gebaut.
+# Wo ist die APK: Actions → Lauf antippen → ganz unten bei „Artifacts“.
+# Von Hand starten: Actions → „Build Nexora APK“ → „Run workflow“.
+
+name: Build Nexora APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read # Bauen braucht keinen Schreibzugriff auf das Repository
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true # ein neuer Push bricht den noch laufenden, älteren Build ab
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Projekt herunterladen
+        uses: actions/checkout@v6
+
+      - name: Projektordner prüfen
+        run: |
+          for f in settings.gradle.kts app/build.gradle.kts gradle/wrapper/gradle-wrapper.properties web/build.mjs; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Datei '$f' fehlt. Der Inhalt des Ordners Nexora muss direkt im Hauptordner des Repositorys liegen (kein zusätzlicher Unterordner)."
+              exit 1
+            fi
+          done
+
+      - name: Gradle-Version aus dem Projekt lesen
+        id: gradle
+        run: |
+          version=$(sed -n 's#.*gradle-\([0-9][0-9.]*\)-bin\.zip.*#\1#p' gradle/wrapper/gradle-wrapper.properties | head -n1)
+          if [ -z "$version" ]; then
+            echo "::error::Keine Gradle-Version in gradle/wrapper/gradle-wrapper.properties gefunden."
+            exit 1
+          fi
+          echo "Gradle $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Java 17 einrichten
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Node.js einrichten
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v4
+
+      - name: Android-Plattform 37.1 installieren
+        run: sdkmanager "platforms;android-37.1" "build-tools;36.0.0"
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ steps.gradle.outputs.version }}
+          cache-provider: basic
+
+      # Ohne festen Schlüssel würde jede neue APK eine andere Signatur bekommen,
+      # und Android würde das Drüberinstallieren verweigern. Der Schlüssel wird
+      # deshalb zwischen den Builds gemerkt (GitHub löscht ihn nach 7 Tagen ohne Build).
+      - name: Signatur-Schlüssel wiederverwenden
+        uses: actions/cache@v5
+        with:
+          path: '~/.android/debug.keystore'
+          key: nexora-debug-keystore-v1
+
+      - name: C++-Test (UTF-8-Stream)
+        working-directory: app/src/main/cpp/tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -I.. utf8_stream_test.cpp -o /tmp/utf8_test
+          /tmp/utf8_test
+
+      - name: Web-Bundle bauen und Web-Tests ausführen
+        working-directory: web
+        run: |
+          node build.mjs
+          node tests/run-vectors.js
+          node tests/provider-gateway.test.js
+          node tests/check-android-sync.cjs
+          node tests/check-inline-syntax.cjs
+          node tests/check-v3-dashboard.cjs
+
+      - name: Android-Unit-Tests
+        run: gradle :app:testDebugUnitTest --console=plain
+
+      - name: Abhängigkeiten prüfen (kein Google-/Tracking-Code)
+        run: gradle :app:verifyNoForbiddenDependencies --console=plain
+
+      - name: Debug-APK bauen
+        run: gradle :app:assembleDebug --console=plain
+
+      - name: APK bereitstellen
+        id: apk
+        run: |
+          src=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$src" ]; then
+            echo "::error::$src wurde nicht erzeugt."
+            ls -R app/build/outputs || true
+            exit 1
+          fi
+          mkdir -p dist
+          apk="dist/Nexora-Final-debug-${{ github.run_number }}.apk"
+          cp "$src" "$apk"
+          size=$(du -h "$apk" | cut -f1)
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          cert=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1) || true
+          {
+            echo '### Nexora-APK ist fertig'
+            echo
+            printf -- '- Datei: `%s` (%s)\n' "$(basename "$apk")" "$size"
+            printf -- '- Prüfsumme (SHA-256): `%s`\n' "$sha"
+            printf -- '- Signatur-Fingerprint: `%s`\n' "${cert:-nicht lesbar}"
+            echo '- Download: weiter unten bei **Artifacts** auf die APK-Datei tippen.'
+            echo
+            echo 'Ändert sich der Signatur-Fingerprint gegenüber dem letzten Build, muss die alte App vor dem Installieren einmal deinstalliert werden.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+
+      - name: APK hochladen
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.apk.outputs.path }}
+          archive: false # direkt als .apk, ohne ZIP zum Entpacken
+          if-no-files-found: error
+          retention-days: 14
